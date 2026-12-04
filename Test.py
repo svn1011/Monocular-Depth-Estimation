@@ -28,9 +28,11 @@ POSE_IMAGE_SIZE = 640 if DEVICE == "cuda" else 512
 POSE_CONFIDENCE = 0.30
 CURRENT_DEPTH_WEIGHT = 0.70
 RADAR_SIZE = 700
-MAP_3D_SIZE = 760
+MAP_3D_SIZE = 900 if DEVICE == "cuda" else 760
 CAMERA_HORIZONTAL_FOV_DEGREES = 70.0
 DEPTH_CALIBRATION_SAMPLES = 30
+POINT_CLOUD_DENSITY = 140 if DEVICE == "cuda" else 95
+POINT_CLOUD_MIN_STEP = 3 if DEVICE == "cuda" else 5
 
 
 def require_file(path):
@@ -217,7 +219,10 @@ def render_3d_map(frame, depth, people, yaw_degrees, pitch_degrees):
     """Reconstruct and render a relative-scale colored point cloud."""
     canvas = np.full((MAP_3D_SIZE, MAP_3D_SIZE, 3), 12, dtype=np.uint8)
     height, width = depth.shape
-    step = max(6, min(height, width) // 75)
+    # Sample substantially more pixels on the GPU profile while retaining a
+    # lighter CPU fallback. At 518p, CUDA uses roughly a 3-pixel grid instead
+    # of the previous 6-pixel grid (about four times as many 3D samples).
+    step = max(POINT_CLOUD_MIN_STEP, min(height, width) // POINT_CLOUD_DENSITY)
 
     rows = np.arange(0, height, step)
     columns = np.arange(0, width, step)
@@ -305,6 +310,8 @@ def render_3d_map(frame, depth, people, yaw_degrees, pitch_degrees):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.68, (255, 255, 255), 2)
     cv2.putText(canvas, f"Yaw {yaw_degrees:.0f} | Pitch {pitch_degrees:.0f}", (16, 54),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (210, 210, 210), 1)
+    cv2.putText(canvas, f"Visible points: {len(screen_x):,} | Sample step: {step}px", (16, 78),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 210, 210), 1)
     cv2.putText(canvas, "A/D rotate | W/S tilt | R reset", (16, MAP_3D_SIZE - 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (210, 210, 210), 1)
     return canvas

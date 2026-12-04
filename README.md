@@ -23,6 +23,7 @@ The project uses **Depth Anything V2 Small** for relative depth and **YOLO11n Po
 - Center, warning, and outer horizontal safety zones
 - 2D radar view with approximately 180 depth-derived obstacle rays
 - Colorized 3D point-cloud reconstruction
+- Hardware-aware high-density point sampling
 - Interactive 3D rotation and tilt
 - CUDA mixed precision, TF32, and cuDNN acceleration when supported
 - Hardware-aware inference resolution and update rate
@@ -135,6 +136,8 @@ The program selects its inference profile automatically:
 | CUDA GPU | 518 px | Every frame | 640 px |
 | CPU | 392 px | Every third frame | 512 px |
 
+The CUDA profile also uses a 900-pixel 3D canvas and a denser point grid; the CPU profile uses a 760-pixel canvas and lighter sampling.
+
 These values can be adjusted near the top of `Test.py`:
 
 ```python
@@ -142,9 +145,10 @@ DEPTH_INPUT_SIZE = 518 if DEVICE == "cuda" else 392
 DEPTH_INTERVAL = 1 if DEVICE == "cuda" else 3
 POSE_IMAGE_SIZE = 640 if DEVICE == "cuda" else 512
 POSE_CONFIDENCE = 0.30
+POINT_CLOUD_DENSITY = 140 if DEVICE == "cuda" else 95
 ```
 
-Lower input sizes or a larger `DEPTH_INTERVAL` improve FPS at the cost of spatial or temporal accuracy.
+Lower input sizes or a larger `DEPTH_INTERVAL` improve FPS at the cost of spatial or temporal accuracy. Increasing `POINT_CLOUD_DENSITY` produces more 3D samples but adds projection and rendering work.
 
 ## How the Mapping Works
 
