@@ -1,0 +1,209 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\definecolor{modelblue}{RGB}{36,92,150}
+\definecolor{processgreen}{RGB}{42,120,88}
+\definecolor{outputorange}{RGB}{190,102,30}
+
+\title{Real-Time Monocular Depth, Human Proximity, and Relative 3D Mapping from a Single RGB Camera}
+
+\author{\IEEEauthorblockN{Author Name}
+\IEEEauthorblockA{Department or Institution\\
+City, Country\\
+email@example.com}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This paper presents the design and implementation of a real-time perception system that converts a single RGB webcam stream into four synchronized views: an annotated human-pose view, a temporally stabilized relative-depth map, a two-dimensional radar-style obstacle view, and an interactive colorized three-dimensional point cloud. The implementation combines a small Depth Anything V2 model with YOLO11n-Pose and uses a shared inference pipeline to avoid redundant person detection. A robust 30-sample startup procedure locks percentile-based depth bounds, reducing display rescaling when the scene changes. Relative depth is further used for person-centric proximity estimation, polar obstacle visualization, and approximate pinhole back-projection. Device-aware profiles vary input resolution, depth update frequency, and point-cloud density between CUDA and CPU execution. The resulting prototype demonstrates how pretrained perception models can be integrated into a coherent, low-cost visualization system without a depth sensor. The system does not recover metric distance or a persistent world map; instead, it provides frame-local, relative spatial awareness and exposes the assumptions required for future metric calibration and multi-frame reconstruction.
+\end{abstract}
+
+\begin{IEEEkeywords}
+monocular depth estimation, human pose estimation, relative depth, point cloud, real-time computer vision, Depth Anything V2, YOLO11
+\end{IEEEkeywords}
+
+\section{Introduction}
+Depth perception supports robotics, assistive systems, surveillance, navigation, and human--machine interaction. Stereo cameras and active sensors can recover useful geometry, but they add cost, calibration requirements, power consumption, or environmental constraints. Monocular depth estimation instead predicts scene structure from one RGB image. Its principal limitation is scale ambiguity: without additional geometric or scene information, a general monocular estimate should not be interpreted as an absolute distance measurement.
+
+This work develops a practical webcam-based perception pipeline around that constraint. The objective is not metric reconstruction, but stable relative spatial awareness. A single Python application performs depth inference, detects and estimates the pose of people, assigns relative proximity values, renders a two-dimensional radar view, and back-projects the current frame into a colorized three-dimensional point cloud. The main contributions are:
+\begin{itemize}
+    \item a unified real-time pipeline that reuses YOLO11n-Pose person boxes instead of running a second detector;
+    \item robust percentile calibration and exponential temporal filtering for a stable relative-depth display;
+    \item two complementary spatial visualizations derived from the same normalized depth field; and
+    \item device-aware CPU and CUDA profiles that explicitly trade spatial density and update rate for responsiveness.
+\end{itemize}
+
+No quantitative accuracy or frame-rate result is claimed because a controlled evaluation dataset and repeatable hardware benchmark are outside the present implementation. This paper therefore reports the system design, implemented algorithms, and an evaluation protocol suitable for subsequent experimental work.
+
+\section{Related Work}
+Depth Anything V2 is a foundation-model approach to monocular depth estimation that uses a DINOv2 encoder and synthetic plus pseudo-labeled real imagery to improve fine-grained prediction quality and robustness~\cite{yang2024depthv2,oquab2023dinov2}. The present system uses the small ViT-S configuration through the authors' \texttt{infer\_image} interface. It consumes the model output as relative depth rather than treating it as calibrated metric range.
+
+YOLO11 supports detection, segmentation, classification, pose estimation, and oriented-object detection within the Ultralytics framework~\cite{ultralytics2024yolo11}. The nano pose model is selected here because its output already contains person bounding boxes and body keypoints. Reusing those boxes avoids a redundant detection pass.
+
+The spatial reconstruction follows the standard perspective-camera relationship used in camera calibration and 3D reconstruction~\cite{opencvcalib3d}. Unlike a calibrated reconstruction, however, the implementation derives focal length from an assumed horizontal field of view and uses normalized model output as the axial coordinate. The generated cloud is consequently a relative visualization rather than Euclidean scene geometry.
+
+\section{System Architecture}
+Fig.~\ref{fig:pipeline} summarizes the data flow. Every camera frame is provided to pose inference. Depth inference runs every frame on CUDA and every third frame on the CPU profile; intervening frames reuse the latest depth estimate. All four views are updated in the same event loop.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    node distance=7mm and 10mm,
+    box/.style={draw, rounded corners, minimum height=9mm, minimum width=25mm, align=center, font=\small},
+    input/.style={box, fill=gray!15},
+    model/.style={box, fill=modelblue!13, draw=modelblue},
+    process/.style={box, fill=processgreen!13, draw=processgreen},
+    output/.style={box, fill=outputorange!13, draw=outputorange},
+    flow/.style={-{Latex[length=2.2mm]}, thick}
+]
+\node[input] (camera) {RGB webcam\\frame};
+\node[model, right=of camera, yshift=8mm] (depth) {Depth Anything V2\\relative depth};
+\node[model, right=of camera, yshift=-8mm] (pose) {YOLO11n-Pose\\boxes and keypoints};
+\node[process, right=of depth] (filter) {temporal filtering\\and fixed bounds};
+\node[process, right=of pose] (people) {zone and median\\proximity analysis};
+\node[output, right=of filter, yshift=11mm] (depthview) {depth view};
+\node[output, right=of filter, yshift=-2mm] (radar) {2D radar};
+\node[output, right=of people, yshift=-15mm] (cloud) {3D point cloud};
+\node[output, below=of people] (annotated) {annotated pose view};
+\draw[flow] (camera) -- (depth);
+\draw[flow] (camera) -- (pose);
+\draw[flow] (depth) -- (filter);
+\draw[flow] (pose) -- (people);
+\draw[flow] (filter) -- (depthview);
+\draw[flow] (filter) -- (radar);
+\draw[flow] (filter) |- (cloud);
+\draw[flow] (people) -- (radar);
+\draw[flow] (people) -- (cloud);
+\draw[flow] (people) -- (annotated);
+\draw[flow] (camera.south) |- (annotated.west);
+\draw[flow] (camera.north) |- (cloud.west);
+\end{tikzpicture}
+\caption{Implemented single-camera perception and visualization pipeline.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Hardware-Aware Configuration}
+At startup, PyTorch selects CUDA when available. Table~\ref{tab:profiles} lists the implemented profiles. CUDA execution additionally enables automatic mixed precision, cuDNN benchmarking, TensorFloat-32 matrix multiplication, and high float32 matmul precision. These settings are intended performance optimizations; their benefit must be measured on the target hardware.
+
+\begin{table}[t]
+\caption{Implemented Runtime Profiles}
+\label{tab:profiles}
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+Parameter & CUDA & CPU \\
+\midrule
+Depth input size & 518 px & 392 px \\
+Depth update interval & 1 frame & 3 frames \\
+Pose input size & 640 px & 512 px \\
+3D canvas size & 900 px & 760 px \\
+Point target density & 140 & 95 \\
+Minimum sample step & 3 px & 5 px \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Depth Stabilization and Calibration}
+Let $D_t(u,v)$ denote the raw model output at time $t$. When a new estimate is available, an exponential filter produces
+\begin{equation}
+\bar{D}_t=\alpha D_t+(1-\alpha)\bar{D}_{t-1},
+\end{equation}
+where $\alpha=0.70$. The system computes the 2nd and 98th percentiles of each filtered depth frame. During startup, 30 pairs are collected; the medians of the lower and upper sequences become fixed bounds $d_{\mathrm{lo}}$ and $d_{\mathrm{hi}}$. Normalized proximity is then
+\begin{equation}
+P(u,v)=\operatorname{clip}\left(
+\frac{\bar{D}_t(u,v)-d_{\mathrm{lo}}}
+{d_{\mathrm{hi}}-d_{\mathrm{lo}}},0,1\right).
+\label{eq:norm}
+\end{equation}
+The denominator is protected by a small numerical floor. A keyboard command restarts calibration. Fixing the display bounds reduces frame-to-frame color remapping, but does not remove monocular scale drift.
+
+\subsection{Human Proximity and Safety Zones}
+The pose model runs only for the person class with confidence threshold 0.30. For each bounding box, the application samples an inner region spanning 20--80\% of its width and 25--75\% of its height. The median of finite normalized values in that region is reported as the person's relative proximity. A central median is more resistant than a single pixel to edge leakage and background contamination.
+
+The image width is divided into five vertical bands: outer-left, warning-left, center, warning-right, and outer-right. Center and warning regions are highlighted in green and yellow respectively, while outer regions are red. These are image-space attention zones, not collision probabilities.
+
+\section{Relative Spatial Visualization}
+\subsection{Two-Dimensional Radar View}
+The radar samples up to approximately 180 image columns and uses the central 15--85\% of image rows. For each column $u$, the 85th percentile of $P(u,v)$ provides a robust near-obstacle response $p_u$. A relative radial range is defined as
+\begin{equation}
+r_u = 1-p_u.
+\end{equation}
+The column is assigned an angle spanning the assumed horizontal field of view $\theta_h=70^{\circ}$. With radar scale $R$, the plotted coordinates are
+\begin{equation}
+x_u=x_c+Rr_u\sin\theta_u,\qquad
+y_u=y_c-Rr_u\cos\theta_u.
+\end{equation}
+Detected people are overlaid using their box-center angle and median proximity. The rings are deliberately labeled as relative range from 0 to 1.
+
+\subsection{Three-Dimensional Point Cloud}
+The cloud sampler chooses a grid step based on image area, requested density, and a device-specific minimum. The assumed focal length is
+\begin{equation}
+f_x=\frac{W}{2\tan(\theta_h/2)}.
+\end{equation}
+The implementation derives a matching vertical field of view and focal length $f_y$. For sampled pixel $(u,v)$, normalized depth is mapped to an axial coordinate $z$ between 0.08 and 1.00, and the point is back-projected as
+\begin{equation}
+x=\frac{(u-W/2)z}{f_x},\qquad
+y=\frac{(v-H/2)z}{f_y}.
+\label{eq:backproject}
+\end{equation}
+Each point retains the corresponding BGR camera color. User-controlled yaw and pitch rotations are applied around a fixed center, followed by perspective projection onto the display canvas. Points are ordered far-to-near so nearer samples overwrite farther samples when they map to the same display pixel. A $2\times2$ pixel footprint improves visibility without converting the cloud into a mesh. Person centers are projected into the same relative view and displayed as labeled markers.
+
+Because $z$ is derived from (\ref{eq:norm}), (\ref{eq:backproject}) does not produce metric coordinates. It is a view-dependent visualization of the current frame. The application contains no camera-pose tracking, loop closure, or persistent multi-frame fusion.
+
+\section{Software Implementation}
+The prototype is implemented in Python using PyTorch, OpenCV, NumPy, Ultralytics, and the local Depth Anything V2 package. Model paths are resolved relative to the script location, and the program checks required weight files before loading. The depth model is configured with a ViT-S encoder, feature width 64, and decoder channels $[48,96,192,384]$.
+
+The event loop records depth and pose inference times separately and applies an exponential average to instantaneous frame rate for display. Camera index 0 is attempted before index 1. Four OpenCV windows expose complementary results. The available controls are summarized in Table~\ref{tab:controls}.
+
+\begin{table}[t]
+\caption{Interactive Controls}
+\label{tab:controls}
+\centering
+\begin{tabular}{cl}
+\toprule
+Key & Action \\
+\midrule
+Q & quit and release camera resources \\
+C & restart fixed-range calibration \\
+A / D & rotate the 3D view left / right \\
+W / S & tilt the 3D view up / down \\
+R & reset yaw and pitch \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Evaluation Plan}
+The current application displays live timing information, but an on-screen observation is not a controlled benchmark. A defensible evaluation should record hardware, software versions, camera resolution, scene class, warm-up duration, and at least several hundred frames per condition. Recommended measurements are:
+\begin{itemize}
+    \item mean, median, 95th-percentile latency, and achieved frame rate for CPU and CUDA profiles;
+    \item temporal depth stability on a static scene, measured as per-pixel or regional variation before and after filtering;
+    \item relative-depth ordering accuracy for objects placed at known near/middle/far positions;
+    \item person detection recall and proximity stability under occlusion and lighting changes; and
+    \item geometric distortion of the point cloud before and after calibrated camera intrinsics replace the assumed field of view.
+\end{itemize}
+Metric-depth error such as absolute relative error or RMSE should only be reported against aligned ground truth, with the alignment method stated. Likewise, any FPS comparison should distinguish full-pipeline throughput from isolated model inference.
+
+\section{Limitations and Future Work}
+The primary limitation is the absence of metric scale. Fixed percentile bounds stabilize visualization but cannot convert relative model output into meters. The 70-degree field of view is an assumption rather than a measured camera intrinsic, and lens distortion is not corrected. Human proximity may be biased when a bounding box includes substantial background, while reflective, transparent, dark, or textureless surfaces may produce unreliable depth.
+
+Future work should first calibrate the camera and replace the assumed intrinsic matrix. Known-distance references or a metric-depth model could then support approximate physical distance. Optical flow or explicit camera-pose estimation could improve temporal consistency, while a confidence-aware fusion stage could accumulate a persistent map. Quantitative tests should precede safety-critical use. For deployment, model licensing, privacy, lighting variability, failure detection, and compute/power constraints must also be addressed.
+
+\section{Conclusion}
+This paper documented a complete implementation that transforms one webcam stream into synchronized pose, depth, radar, and point-cloud views. Its key engineering choices are model-output reuse, robust fixed-range calibration, temporal smoothing, device-aware inference, and explicit presentation of all geometry as relative. The prototype provides a useful platform for visualization and experimentation, while its stated assumptions prevent relative monocular estimates from being misrepresented as metric reconstruction. Camera calibration, controlled benchmarking, and multi-frame fusion are the clearest next steps toward a more rigorous spatial-perception system.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
